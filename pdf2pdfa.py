@@ -7,9 +7,9 @@ output: sharp text at 300 DPI with minimal file size.
 
 MRC Pipeline per page:
   1. pdftoppm   → render page as 300 DPI RGB PNG
-  2. ImageMagick → create binary text mask (threshold) at 300 DPI
+  2. Sauvola    → adaptive binarization at 600 DPI (upscaled) for smooth edges
   3. jbig2enc   → compress text mask losslessly (JBIG2)
-  4. ImageMagick → downsample color background to 150 DPI, JPEG Q40
+  4. PIL/Pillow → downsample color background to 150 DPI, JPEG Q40
   5. pikepdf    → assemble MRC PDF (background + stencil mask layers)
   6. ocrmypdf   → add German OCR text layer + PDF/A-2b conformance
 
@@ -20,14 +20,14 @@ Usage:
     python pdf2pdfa.py *.pdf
     python pdf2pdfa.py /path/to/folder/
     python pdf2pdfa.py input.pdf --output-dir archiv
-    python pdf2pdfa.py scan.pdf --sauvola-k 0.05  # dünnerer Text
+    python pdf2pdfa.py scan.pdf --sauvola-k 0.15    # dünnerer Text
+    python pdf2pdfa.py scan.pdf --clahe             # Kontrast verbessern
 
 Requirements:
     brew install ocrmypdf          # includes tesseract, ghostscript
     brew install poppler           # pdftoppm
     brew install jbig2enc          # JBIG2 lossless compression
-    pip install pikepdf pillow     # PDF assembly + image processing
-    port install ImageMagick       # or: brew install imagemagick
+    pip install pikepdf pillow numpy  # PDF assembly + image processing
 """
 
 import argparse
@@ -257,24 +257,265 @@ def _sauvola_threshold(gray: np.ndarray, window_size: int = 25, k: float = 0.1, 
     return gray < threshold
 
 
-def _make_text_mask(page_png: Path, window_size: int, k: float, out_dir: Path) -> tuple[Path, np.ndarray]:
+def _erode_mask(mask: np.ndarray, iterations: int = 1) -> np.ndarray:
     """
-    Create binary text mask using Sauvola adaptive binarization.
+    Erode binary mask to thin text strokes.
     
-    Sauvola produces thinner, more accurate text than global thresholding
-    because it adapts to local contrast - anti-aliased gray pixels at text
-    edges get classified as background rather than foreground.
+    Uses a 3x3 cross structuring element for gentle erosion that removes
+    the outermost pixel layer from text strokes without destroying thin lines.
+    """
+    if iterations <= 0:
+        return mask
     
-    Colored areas (logos, graphics) are excluded via saturation filtering.
+    result = mask.copy()
+    for _ in range(iterations):
+        padded = np.pad(result, 1, mode='constant', constant_values=False)
+        # 3x3 cross kernel: pixel stays True only if center + 4-neighbors are all True
+        eroded = (
+            padded[1:-1, 1:-1] &  # center
+            padded[0:-2, 1:-1] &  # top
+            padded[2:, 1:-1] &    # bottom
+            padded[1:-1, 0:-2] &  # left
+            padded[1:-1, 2:]      # right
+        )
+        result = eroded
+    return result
+
+
+def _apply_clahe(gray: np.ndarray, clip_limit: float = 2.0, tile_size: int = 8) -> np.ndarray:
+    """
+    Apply Contrast Limited Adaptive Histogram Equalization (CLAHE) to grayscale.
+    
+    CLAHE improves local contrast in low-contrast scanned documents by:
+    1. Dividing image into tiles
+    2. Equalizing histogram in each tile with clipping to prevent noise amplification
+    3. Bilinear interpolation at tile boundaries for smooth result
+    
+    Args:
+        gray: Grayscale image as float64 array (0-255 range)
+        clip_limit: Contrast limiting threshold (higher = more contrast, more noise)
+        tile_size: Number of tiles in each dimension (8 = 8x8 grid)
+    
+    Returns:
+        Contrast-enhanced grayscale image (0-255 range)
+    """
+    gray_uint8 = np.clip(gray, 0, 255).astype(np.uint8)
+    h, w = gray_uint8.shape
+    
+    # Calculate tile dimensions
+    tile_h = max(1, h // tile_size)
+    tile_w = max(1, w // tile_size)
+    
+    # Pad image to be divisible by tile size
+    pad_h = (tile_size - (h % tile_size)) % tile_size
+    pad_w = (tile_size - (w % tile_size)) % tile_size
+    if pad_h > 0 or pad_w > 0:
+        gray_padded = np.pad(gray_uint8, ((0, pad_h), (0, pad_w)), mode='edge')
+    else:
+        gray_padded = gray_uint8
+    
+    padded_h, padded_w = gray_padded.shape
+    actual_tile_h = padded_h // tile_size
+    actual_tile_w = padded_w // tile_size
+    
+    # Compute clipped histogram lookup tables for each tile
+    luts = np.zeros((tile_size, tile_size, 256), dtype=np.uint8)
+    n_pixels_per_tile = actual_tile_h * actual_tile_w
+    clip_threshold = int(clip_limit * n_pixels_per_tile / 256)
+    
+    for ty in range(tile_size):
+        for tx in range(tile_size):
+            y0, y1 = ty * actual_tile_h, (ty + 1) * actual_tile_h
+            x0, x1 = tx * actual_tile_w, (tx + 1) * actual_tile_w
+            tile = gray_padded[y0:y1, x0:x1]
+            
+            # Compute histogram
+            hist, _ = np.histogram(tile.flatten(), bins=256, range=(0, 256))
+            
+            # Clip histogram and redistribute excess
+            excess = 0
+            for i in range(256):
+                if hist[i] > clip_threshold:
+                    excess += hist[i] - clip_threshold
+                    hist[i] = clip_threshold
+            
+            # Redistribute excess uniformly
+            redistribute = excess // 256
+            hist += redistribute
+            
+            # Build cumulative distribution function (CDF) as lookup table
+            cdf = hist.cumsum()
+            cdf_min = cdf[cdf > 0].min() if cdf.max() > 0 else 0
+            cdf_range = cdf.max() - cdf_min
+            if cdf_range > 0:
+                luts[ty, tx] = ((cdf - cdf_min) * 255 / cdf_range).astype(np.uint8)
+            else:
+                luts[ty, tx] = np.arange(256, dtype=np.uint8)
+    
+    # Apply with bilinear interpolation between tiles
+    result = np.zeros_like(gray_padded, dtype=np.float32)
+    
+    for y in range(padded_h):
+        for x in range(padded_w):
+            # Find surrounding tile centers
+            ty = y / actual_tile_h - 0.5
+            tx = x / actual_tile_w - 0.5
+            
+            ty0 = max(0, min(tile_size - 1, int(np.floor(ty))))
+            ty1 = max(0, min(tile_size - 1, ty0 + 1))
+            tx0 = max(0, min(tile_size - 1, int(np.floor(tx))))
+            tx1 = max(0, min(tile_size - 1, tx0 + 1))
+            
+            # Interpolation weights
+            fy = ty - ty0
+            fx = tx - tx0
+            fy = max(0, min(1, fy))
+            fx = max(0, min(1, fx))
+            
+            pixel = gray_padded[y, x]
+            
+            # Bilinear interpolation of 4 surrounding tile LUTs
+            v00 = luts[ty0, tx0, pixel]
+            v01 = luts[ty0, tx1, pixel]
+            v10 = luts[ty1, tx0, pixel]
+            v11 = luts[ty1, tx1, pixel]
+            
+            result[y, x] = (1 - fy) * ((1 - fx) * v00 + fx * v01) + fy * ((1 - fx) * v10 + fx * v11)
+    
+    # Remove padding and return
+    return result[:h, :w].astype(float)
+
+
+def _apply_clahe_fast(gray: np.ndarray, clip_limit: float = 2.0, tile_size: int = 8) -> np.ndarray:
+    """
+    Fast CLAHE implementation using vectorized operations.
+    
+    Simplified approach: apply histogram equalization per tile, then blend.
+    Less accurate than full bilinear interpolation but much faster.
+    """
+    gray_uint8 = np.clip(gray, 0, 255).astype(np.uint8)
+    h, w = gray_uint8.shape
+    result = np.zeros_like(gray_uint8, dtype=np.float32)
+    
+    tile_h = max(1, (h + tile_size - 1) // tile_size)
+    tile_w = max(1, (w + tile_size - 1) // tile_size)
+    
+    for ty in range(tile_size):
+        for tx in range(tile_size):
+            y0 = ty * tile_h
+            y1 = min((ty + 1) * tile_h, h)
+            x0 = tx * tile_w
+            x1 = min((tx + 1) * tile_w, w)
+            
+            if y1 <= y0 or x1 <= x0:
+                continue
+            
+            tile = gray_uint8[y0:y1, x0:x1]
+            n_pixels = tile.size
+            clip_threshold = max(1, int(clip_limit * n_pixels / 256))
+            
+            # Compute and clip histogram
+            hist, _ = np.histogram(tile.flatten(), bins=256, range=(0, 256))
+            excess = np.maximum(hist - clip_threshold, 0).sum()
+            hist = np.minimum(hist, clip_threshold)
+            hist += excess // 256
+            
+            # Build CDF lookup table
+            cdf = hist.cumsum()
+            cdf_min = cdf[cdf > 0].min() if cdf.max() > 0 else 0
+            cdf_range = cdf.max() - cdf_min
+            if cdf_range > 0:
+                lut = ((cdf - cdf_min) * 255 / cdf_range).astype(np.uint8)
+            else:
+                lut = np.arange(256, dtype=np.uint8)
+            
+            # Apply LUT to tile
+            result[y0:y1, x0:x1] = lut[tile]
+    
+    return result.astype(float)
+
+
+def _upscale_grayscale(gray: np.ndarray, scale: int = 2) -> np.ndarray:
+    """
+    Upscale grayscale image for higher-resolution binarization.
+    
+    Commercial MRC tools like Adobe Acrobat use 600-900 DPI text masks
+    even for 300 DPI source images. This produces smoother character edges
+    because Sauvola binarization has more pixels to work with at boundaries.
+    
+    Uses bicubic interpolation (Pillow BICUBIC) for smooth upscaling.
+    """
+    if scale <= 1:
+        return gray
+    
+    h, w = gray.shape
+    img = Image.fromarray(gray.astype(np.uint8), mode='L')
+    upscaled = img.resize((w * scale, h * scale), Image.BICUBIC)
+    return np.array(upscaled).astype(float)
+
+
+def _downscale_mask(mask: np.ndarray, scale: int = 2) -> np.ndarray:
+    """
+    Downscale binary mask back to original resolution.
+    
+    Uses nearest-neighbor to preserve binary nature, then applies
+    majority voting in each scale×scale block to avoid aliasing artifacts.
+    """
+    if scale <= 1:
+        return mask
+    
+    h, w = mask.shape
+    new_h, new_w = h // scale, w // scale
+    
+    # Reshape into blocks and take majority vote
+    # This is more accurate than simple nearest-neighbor downscaling
+    trimmed = mask[:new_h * scale, :new_w * scale]
+    blocks = trimmed.reshape(new_h, scale, new_w, scale)
+    # Sum pixels in each block; if > half are True, result is True
+    block_sums = blocks.sum(axis=(1, 3))
+    threshold = (scale * scale) // 2
+    return block_sums > threshold
+
+
+def _make_text_mask(
+    page_png: Path,
+    window_size: int,
+    k: float,
+    erosion: int,
+    out_dir: Path,
+    mask_scale: int = 2,
+    clahe: bool = False,
+) -> tuple[Path, np.ndarray]:
+    """
+    Create binary text mask using Sauvola binarization at higher resolution.
+    
+    Upscales grayscale 2x before binarization (300→600 DPI equivalent),
+    then downscales the mask back. This produces smoother character edges
+    similar to commercial MRC tools like Adobe Acrobat.
     """
     img = Image.open(page_png).convert("RGB")
     arr = np.array(img)
+    orig_h, orig_w = arr.shape[:2]
     r, g, b = arr[:, :, 0].astype(float), arr[:, :, 1].astype(float), arr[:, :, 2].astype(float)
     
     gray = 0.299 * r + 0.587 * g + 0.114 * b
     
-    dark_mask = _sauvola_threshold(gray, window_size=window_size, k=k)
+    if clahe:
+        gray = _apply_clahe_fast(gray, clip_limit=2.0, tile_size=8)
     
+    gray_upscaled = _upscale_grayscale(gray, scale=mask_scale)
+    upscaled_window = window_size * mask_scale
+    
+    dark_mask_upscaled = _sauvola_threshold(gray_upscaled, window_size=upscaled_window, k=k)
+    
+    # Downscale mask back to original resolution
+    dark_mask = _downscale_mask(dark_mask_upscaled, scale=mask_scale)
+    
+    # Ensure mask matches original dimensions (in case of rounding)
+    if dark_mask.shape != (orig_h, orig_w):
+        dark_mask = dark_mask[:orig_h, :orig_w]
+    
+    # Exclude colored areas (logos, graphics)
     max_rgb = np.maximum(np.maximum(r, g), b)
     min_rgb = np.minimum(np.minimum(r, g), b)
     with np.errstate(divide='ignore', invalid='ignore'):
@@ -282,6 +523,9 @@ def _make_text_mask(page_png: Path, window_size: int, k: float, out_dir: Path) -
     
     colored_mask = saturation > 0.20
     text_mask = dark_mask & ~colored_mask
+    
+    if erosion > 0:
+        text_mask = _erode_mask(text_mask, iterations=erosion)
     
     inverted_mask = ~text_mask
     mask_img = Image.fromarray(inverted_mask.astype(np.uint8) * 255, mode='L')
@@ -292,9 +536,9 @@ def _make_text_mask(page_png: Path, window_size: int, k: float, out_dir: Path) -
 
 
 def _compress_mask_jbig2(mask_pbm: Path, out_dir: Path) -> Path:
-    """Compress a binary mask with jbig2enc (lossless). Returns .jbig2 file."""
+    """Compress binary mask with jbig2enc in generic (lossless) mode."""
     jbig2_path = out_dir / "mask.jbig2"
-    # jbig2 -p writes PDF-ready JBIG2 data to stdout
+    
     result = subprocess.run(
         [JBIG2_BIN, "-p", str(mask_pbm)],
         check=True,
@@ -346,7 +590,9 @@ def _build_mrc_page(
     bg_quality: int,
     window_size: int,
     sauvola_k: float,
+    erosion: int,
     work_dir: Path,
+    clahe: bool = False,
 ) -> pikepdf.Page:
     """
     Build one MRC page in the pikepdf document.
@@ -355,7 +601,7 @@ def _build_mrc_page(
       1. Color JPEG background at bg_dpi (low res, small file)
       2. JBIG2 stencil mask at text_dpi (high res, lossless text)
     """
-    mask_pbm, text_mask = _make_text_mask(page_png, window_size, sauvola_k, work_dir)
+    mask_pbm, text_mask = _make_text_mask(page_png, window_size, sauvola_k, erosion, work_dir, clahe=clahe)
     mask_jbig2 = _compress_mask_jbig2(mask_pbm, work_dir)
     
     bg_path, bg_w, bg_h = _make_background_jpeg(
@@ -430,7 +676,9 @@ def _build_mrc_pdf(
     bg_quality: int,
     window_size: int,
     sauvola_k: float,
+    erosion: int,
     logger: logging.Logger,
+    clahe: bool = False,
 ) -> None:
     """Build a full MRC PDF from all pages of source."""
     with pikepdf.open(source) as src_pdf:
@@ -447,8 +695,8 @@ def _build_mrc_pdf(
             page_png = _render_page(source, page_num, text_dpi, page_dir)
             mrc_page = _build_mrc_page(
                 pdf_writer, page_png,
-                text_dpi, bg_dpi, bg_quality, window_size, sauvola_k,
-                page_dir,
+                text_dpi, bg_dpi, bg_quality, window_size, sauvola_k, erosion,
+                page_dir, clahe=clahe,
             )
             pdf_writer.pages.append(mrc_page)
             logger.debug("  MRC Seite %d/%d", page_num, num_pages)
@@ -532,8 +780,10 @@ def convert_single(
     bg_dpi: int,
     window_size: int,
     sauvola_k: float,
+    erosion: int,
     logger: logging.Logger,
     verbose: bool = False,
+    clahe: bool = False,
 ) -> ConversionResult:
     """Convert a single PDF to PDF/A-2b using MRC compression."""
     destination = resolve_output_path(source, output_dir)
@@ -556,7 +806,9 @@ def convert_single(
                 bg_quality=bg_quality,
                 window_size=window_size,
                 sauvola_k=sauvola_k,
+                erosion=erosion,
                 logger=logger,
+                clahe=clahe,
             )
         except Exception as exc:
             duration = time.monotonic() - start
@@ -634,15 +886,17 @@ def run_batch(
     bg_dpi: int,
     window_size: int,
     sauvola_k: float,
+    erosion: int,
     logger: logging.Logger,
     verbose: bool = False,
+    clahe: bool = False,
 ) -> ConversionStats:
     stats = ConversionStats()
     total = len(pdfs)
 
     for idx, pdf in enumerate(pdfs, start=1):
         logger.info("[%d/%d] %s", idx, total, pdf.name)
-        result = convert_single(pdf, output_dir, bg_quality, bg_dpi, window_size, sauvola_k, logger, verbose=verbose)
+        result = convert_single(pdf, output_dir, bg_quality, bg_dpi, window_size, sauvola_k, erosion, logger, verbose=verbose, clahe=clahe)
         stats.results.append(result)
 
     return stats
@@ -761,12 +1015,31 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--sauvola-k",
         type=float,
-        default=0.1,
+        default=0.2,
         metavar="K",
         help=(
-            "Sauvola k-Faktor (Standard: 0.1). "
-            "Niedriger = erhält feine Striche, höher = weniger Rauschen. "
-            "Empfohlen: 0.05-0.2 für dünneren Text."
+            "Sauvola k-Faktor (Standard: 0.2). "
+            "Niedriger = dünnere Striche, höher = dickere Striche. "
+            "Empfohlen: 0.15-0.3."
+        ),
+    )
+    parser.add_argument(
+        "--erosion",
+        type=int,
+        default=0,
+        metavar="N",
+        help=(
+            "Erosions-Iterationen für Textmaske (Standard: 0). "
+            "0 = keine Erosion, 1-2 = dünnerer Text. "
+            "Bei Upscaling meist nicht nötig."
+        ),
+    )
+    parser.add_argument(
+        "--clahe",
+        action="store_true",
+        help=(
+            "CLAHE-Kontrastverbesserung vor Binarisierung. "
+            "Verbessert OCR bei schwachem Kontrast (blasse Scans, vergilbtes Papier)."
         ),
     )
     parser.add_argument(
@@ -792,8 +1065,9 @@ def main() -> int:
     logger.info("pdf2pdfa - PDF → PDF/A-2b Konverter (MRC-Modus)")
     logger.info("ocrmypdf: %s | pdftoppm: %s | jbig2: %s", OCRMYPDF_BIN, PDFTOPPM_BIN, JBIG2_BIN)
     logger.info(
-        "Ausgabe-Ordner: %s | Hintergrund: %d DPI, Q%d | Sauvola: window=%d, k=%.2f",
-        args.output_dir, args.bg_dpi, args.bg_quality, args.window_size, args.sauvola_k,
+        "Ausgabe-Ordner: %s | Hintergrund: %d DPI, Q%d | Sauvola: window=%d, k=%.2f | Erosion: %d | CLAHE: %s",
+        args.output_dir, args.bg_dpi, args.bg_quality, args.window_size, args.sauvola_k, args.erosion,
+        "ein" if args.clahe else "aus",
     )
 
     pdfs = collect_pdfs(args.inputs)
@@ -804,8 +1078,8 @@ def main() -> int:
     logger.info("Gefunden: %d PDF-Datei(en)", len(pdfs))
 
     stats = run_batch(
-        pdfs, args.output_dir, args.bg_quality, args.bg_dpi, args.window_size, args.sauvola_k,
-        logger, verbose=args.verbose,
+        pdfs, args.output_dir, args.bg_quality, args.bg_dpi, args.window_size, args.sauvola_k, args.erosion,
+        logger, verbose=args.verbose, clahe=args.clahe,
     )
     print_statistics(stats, logger)
 
