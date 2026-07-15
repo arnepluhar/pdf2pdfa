@@ -7,7 +7,7 @@ output: sharp text at 300 DPI with minimal file size.
 
 MRC Pipeline per page:
   1. pdftoppm   → render page as 300 DPI RGB PNG
-  2. Sauvola    → adaptive binarization at 600 DPI (upscaled) for smooth edges
+  2. Sauvola    → adaptive binarization at 1200 DPI (4x upscaled) for smooth edges
   3. jbig2enc   → compress text mask losslessly (JBIG2)
   4. PIL/Pillow → downsample color background to 150 DPI, JPEG Q40
   5. pikepdf    → assemble MRC PDF (background + stencil mask layers)
@@ -22,12 +22,14 @@ Usage:
     python pdf2pdfa.py input.pdf --output-dir archiv
     python pdf2pdfa.py scan.pdf --sauvola-k 0.15    # dünnerer Text
     python pdf2pdfa.py scan.pdf --clahe             # Kontrast verbessern
+    python pdf2pdfa.py scan.pdf --thinning 1        # dünnere Textstriche
 
 Requirements:
     brew install ocrmypdf          # includes tesseract, ghostscript
     brew install poppler           # pdftoppm
     brew install jbig2enc          # JBIG2 lossless compression
     pip install pikepdf pillow numpy  # PDF assembly + image processing
+    pip install scikit-image          # optional: for --thinning
 """
 
 import argparse
@@ -477,21 +479,51 @@ def _downscale_mask(mask: np.ndarray, scale: int = 2) -> np.ndarray:
     return block_sums > threshold
 
 
+def _apply_thinning(mask: np.ndarray, iterations: int = 1) -> np.ndarray:
+    """
+    Apply Zhang-Suen thinning to reduce stroke width.
+    
+    Uses skimage.morphology.thin for morphological thinning.
+    Each iteration removes one pixel layer from stroke boundaries.
+    
+    Args:
+        mask: Binary mask (True = text foreground)
+        iterations: Number of thinning iterations (1-3 recommended)
+    
+    Returns:
+        Thinned binary mask
+    """
+    if iterations <= 0:
+        return mask
+    
+    from skimage.morphology import thin
+    
+    # thin() expects True=foreground, returns thinned version
+    # max_num_iter controls how many iterations of boundary removal
+    # Each iteration removes ~1 pixel from edges
+    thinned = thin(mask, max_num_iter=iterations * 10)
+    return thinned
+
+
 def _make_text_mask(
     page_png: Path,
     window_size: int,
     k: float,
     erosion: int,
     out_dir: Path,
-    mask_scale: int = 2,
+    mask_scale: int = 4,
     clahe: bool = False,
+    thinning: int = 0,
 ) -> tuple[Path, np.ndarray]:
     """
     Create binary text mask using Sauvola binarization at higher resolution.
     
-    Upscales grayscale 2x before binarization (300→600 DPI equivalent),
+    Upscales grayscale 4x before binarization (300→1200 DPI equivalent),
     then downscales the mask back. This produces smoother character edges
     similar to commercial MRC tools like Adobe Acrobat.
+    
+    Args:
+        thinning: Zhang-Suen thinning iterations (0=off, 1-3 recommended)
     """
     img = Image.open(page_png).convert("RGB")
     arr = np.array(img)
@@ -526,6 +558,9 @@ def _make_text_mask(
     
     if erosion > 0:
         text_mask = _erode_mask(text_mask, iterations=erosion)
+    
+    if thinning > 0:
+        text_mask = _apply_thinning(text_mask, iterations=thinning)
     
     inverted_mask = ~text_mask
     mask_img = Image.fromarray(inverted_mask.astype(np.uint8) * 255, mode='L')
@@ -593,6 +628,7 @@ def _build_mrc_page(
     erosion: int,
     work_dir: Path,
     clahe: bool = False,
+    thinning: int = 0,
 ) -> pikepdf.Page:
     """
     Build one MRC page in the pikepdf document.
@@ -601,7 +637,7 @@ def _build_mrc_page(
       1. Color JPEG background at bg_dpi (low res, small file)
       2. JBIG2 stencil mask at text_dpi (high res, lossless text)
     """
-    mask_pbm, text_mask = _make_text_mask(page_png, window_size, sauvola_k, erosion, work_dir, clahe=clahe)
+    mask_pbm, text_mask = _make_text_mask(page_png, window_size, sauvola_k, erosion, work_dir, clahe=clahe, thinning=thinning)
     mask_jbig2 = _compress_mask_jbig2(mask_pbm, work_dir)
     
     bg_path, bg_w, bg_h = _make_background_jpeg(
@@ -679,6 +715,7 @@ def _build_mrc_pdf(
     erosion: int,
     logger: logging.Logger,
     clahe: bool = False,
+    thinning: int = 0,
 ) -> None:
     """Build a full MRC PDF from all pages of source."""
     with pikepdf.open(source) as src_pdf:
@@ -696,7 +733,7 @@ def _build_mrc_pdf(
             mrc_page = _build_mrc_page(
                 pdf_writer, page_png,
                 text_dpi, bg_dpi, bg_quality, window_size, sauvola_k, erosion,
-                page_dir, clahe=clahe,
+                page_dir, clahe=clahe, thinning=thinning,
             )
             pdf_writer.pages.append(mrc_page)
             logger.debug("  MRC Seite %d/%d", page_num, num_pages)
@@ -784,6 +821,7 @@ def convert_single(
     logger: logging.Logger,
     verbose: bool = False,
     clahe: bool = False,
+    thinning: int = 0,
 ) -> ConversionResult:
     """Convert a single PDF to PDF/A-2b using MRC compression."""
     destination = resolve_output_path(source, output_dir)
@@ -809,6 +847,7 @@ def convert_single(
                 erosion=erosion,
                 logger=logger,
                 clahe=clahe,
+                thinning=thinning,
             )
         except Exception as exc:
             duration = time.monotonic() - start
@@ -890,13 +929,14 @@ def run_batch(
     logger: logging.Logger,
     verbose: bool = False,
     clahe: bool = False,
+    thinning: int = 0,
 ) -> ConversionStats:
     stats = ConversionStats()
     total = len(pdfs)
 
     for idx, pdf in enumerate(pdfs, start=1):
         logger.info("[%d/%d] %s", idx, total, pdf.name)
-        result = convert_single(pdf, output_dir, bg_quality, bg_dpi, window_size, sauvola_k, erosion, logger, verbose=verbose, clahe=clahe)
+        result = convert_single(pdf, output_dir, bg_quality, bg_dpi, window_size, sauvola_k, erosion, logger, verbose=verbose, clahe=clahe, thinning=thinning)
         stats.results.append(result)
 
     return stats
@@ -1043,6 +1083,17 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--thinning",
+        type=int,
+        default=0,
+        metavar="N",
+        help=(
+            "Zhang-Suen Thinning-Iterationen (Standard: 0). "
+            "1-3 = dünnere Textstriche durch morphologische Ausdünnung. "
+            "Nützlich wenn Text trotz 4x-Upscaling zu fett erscheint."
+        ),
+    )
+    parser.add_argument(
         "--log",
         metavar="DATEI",
         help="Fehlerprotokoll in Datei schreiben (zusätzlich zur Konsolenausgabe)",
@@ -1065,9 +1116,9 @@ def main() -> int:
     logger.info("pdf2pdfa - PDF → PDF/A-2b Konverter (MRC-Modus)")
     logger.info("ocrmypdf: %s | pdftoppm: %s | jbig2: %s", OCRMYPDF_BIN, PDFTOPPM_BIN, JBIG2_BIN)
     logger.info(
-        "Ausgabe-Ordner: %s | Hintergrund: %d DPI, Q%d | Sauvola: window=%d, k=%.2f | Erosion: %d | CLAHE: %s",
+        "Ausgabe-Ordner: %s | Hintergrund: %d DPI, Q%d | Sauvola: window=%d, k=%.2f | Erosion: %d | CLAHE: %s | Thinning: %d",
         args.output_dir, args.bg_dpi, args.bg_quality, args.window_size, args.sauvola_k, args.erosion,
-        "ein" if args.clahe else "aus",
+        "ein" if args.clahe else "aus", args.thinning,
     )
 
     pdfs = collect_pdfs(args.inputs)
@@ -1079,7 +1130,7 @@ def main() -> int:
 
     stats = run_batch(
         pdfs, args.output_dir, args.bg_quality, args.bg_dpi, args.window_size, args.sauvola_k, args.erosion,
-        logger, verbose=args.verbose, clahe=args.clahe,
+        logger, verbose=args.verbose, clahe=args.clahe, thinning=args.thinning,
     )
     print_statistics(stats, logger)
 
