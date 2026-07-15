@@ -1015,12 +1015,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--sauvola-k",
         type=float,
-        default=0.2,
+        default=0.18,
         metavar="K",
         help=(
-            "Sauvola k-Faktor (Standard: 0.2). "
+            "Sauvola k-Faktor (Standard: 0.18). "
             "Niedriger = dünnere Striche, höher = dickere Striche. "
-            "Empfohlen: 0.15-0.3."
+            "Empfohlen: 0.15-0.25."
         ),
     )
     parser.add_argument(
