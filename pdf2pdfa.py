@@ -44,7 +44,7 @@ from pathlib import Path
 
 import numpy as np
 import pikepdf
-from PIL import Image
+from PIL import Image, ImageFilter
 
 
 # ---------------------------------------------------------------------------
@@ -205,7 +205,38 @@ def _render_page(pdf_path: Path, page_num: int, dpi: int, out_dir: Path) -> Path
     return matches[-1]
 
 
-def _make_text_mask(page_png: Path, threshold: int, out_dir: Path) -> tuple[Path, np.ndarray]:
+def _compute_adaptive_threshold(gray: np.ndarray) -> int:
+    """
+    Compute adaptive threshold based on document characteristics.
+    
+    Documents with mostly black text (like Generali) need ~50% threshold.
+    Documents with gray text (like Kreditkartenabrechnung) need ~60% threshold.
+    
+    Algorithm:
+      1. Find all "text candidate" pixels (gray < 150, i.e. < 60%)
+      2. Calculate ratio of very dark pixels (< 50) to total text candidates
+      3. If ratio < 30%: document has gray text → use 60%
+         If ratio < 50%: mixed text → use 55%
+         Otherwise: black text → use 50%
+    """
+    text_candidates = gray < 150  # Potential text pixels
+    total_text = np.sum(text_candidates)
+    
+    if total_text == 0:
+        return 50  # Default for blank pages
+    
+    very_dark = np.sum(gray < 50)
+    dark_ratio = very_dark / total_text * 100
+    
+    if dark_ratio < 30:
+        return 60  # Gray text document (e.g., Kreditkartenabrechnung)
+    elif dark_ratio < 50:
+        return 55  # Mixed text
+    else:
+        return 50  # Black text document (e.g., Generali)
+
+
+def _make_text_mask(page_png: Path, threshold: int, out_dir: Path) -> tuple[Path, np.ndarray, int]:
     """
     Create a binary text mask from a page image, excluding colored areas.
     
@@ -217,13 +248,19 @@ def _make_text_mask(page_png: Path, threshold: int, out_dir: Path) -> tuple[Path
       2. Calculate color saturation, exclude pixels with saturation > 20%
       3. Result: Only dark AND non-colored pixels = text
     
-    Returns: (mask_path, mask_array) - mask_array is needed for background cleaning
+    If threshold is 0, uses adaptive threshold based on document analysis.
+    
+    Returns: (mask_path, mask_array, effective_threshold)
     """
     img = Image.open(page_png).convert("RGB")
     arr = np.array(img)
     r, g, b = arr[:, :, 0].astype(float), arr[:, :, 1].astype(float), arr[:, :, 2].astype(float)
     
     gray = 0.299 * r + 0.587 * g + 0.114 * b  # ITU-R BT.601 luminance
+    
+    # Adaptive threshold: analyze document to choose optimal value
+    if threshold == 0:
+        threshold = _compute_adaptive_threshold(gray)
     
     threshold_value = int(255 * threshold / 100.0)
     dark_mask = gray < threshold_value
@@ -243,7 +280,7 @@ def _make_text_mask(page_png: Path, threshold: int, out_dir: Path) -> tuple[Path
     mask_path = out_dir / "mask.pbm"
     mask_img.save(mask_path, format='PPM')
     
-    return mask_path, text_mask
+    return mask_path, text_mask, threshold
 
 
 def _compress_mask_jbig2(mask_pbm: Path, out_dir: Path) -> Path:
@@ -268,13 +305,7 @@ def _make_background_jpeg(
     text_mask: np.ndarray,
     out_dir: Path,
 ) -> tuple[Path, int, int]:
-    """
-    Create background layer with text areas replaced by white.
-    
-    Adobe's MRC approach: text pixels are removed from background before JPEG
-    compression. This dramatically improves compression ratio since large
-    white areas compress nearly to zero.
-    """
+    """Create background layer with blur for better JPEG compression."""
     img = Image.open(page_png).convert("RGB")
     orig_w, orig_h = img.size
     
@@ -283,17 +314,13 @@ def _make_background_jpeg(
     new_h = max(1, int(orig_h * scale))
     
     img_resized = img.resize((new_w, new_h), Image.LANCZOS)
-    mask_resized = Image.fromarray(text_mask.astype(np.uint8) * 255).resize(
-        (new_w, new_h), Image.NEAREST
-    )
     
-    arr = np.array(img_resized)
-    mask_arr = np.array(mask_resized)
-    arr[mask_arr > 128] = [255, 255, 255]
+    # Blur removes fine details (text edges) that hurt JPEG compression
+    # Text is rendered via mask overlay, so blur is invisible in final output
+    blurred = img_resized.filter(ImageFilter.GaussianBlur(radius=1))
     
-    cleaned = Image.fromarray(arr)
     bg_path = out_dir / "background.jpg"
-    cleaned.save(bg_path, "JPEG", quality=bg_quality, optimize=True, subsampling=2)
+    blurred.save(bg_path, "JPEG", quality=bg_quality, optimize=True, subsampling=2)
     
     return bg_path, new_w, new_h
 
@@ -311,15 +338,17 @@ def _build_mrc_page(
     bg_quality: int,
     text_threshold: int,
     work_dir: Path,
-) -> pikepdf.Page:
+) -> tuple[pikepdf.Page, int]:
     """
     Build one MRC page in the pikepdf document.
 
     Layer structure (bottom to top):
       1. Color JPEG background at bg_dpi (low res, small file)
       2. JBIG2 stencil mask at text_dpi (high res, lossless text)
+    
+    Returns: (page, effective_threshold) - threshold may differ from input if adaptive (0)
     """
-    mask_pbm, text_mask = _make_text_mask(page_png, text_threshold, work_dir)
+    mask_pbm, text_mask, effective_threshold = _make_text_mask(page_png, text_threshold, work_dir)
     mask_jbig2 = _compress_mask_jbig2(mask_pbm, work_dir)
     
     bg_path, bg_w, bg_h = _make_background_jpeg(
@@ -383,7 +412,7 @@ def _build_mrc_page(
         Contents=pikepdf.Stream(pdf_writer, content.encode()),
     )
 
-    return pikepdf.Page(page_dict)
+    return pikepdf.Page(page_dict), effective_threshold
 
 
 def _build_mrc_pdf(
@@ -396,7 +425,6 @@ def _build_mrc_pdf(
     logger: logging.Logger,
 ) -> None:
     """Build a full MRC PDF from all pages of source."""
-    # Count pages
     with pikepdf.open(source) as src_pdf:
         num_pages = len(src_pdf.pages)
 
@@ -405,17 +433,17 @@ def _build_mrc_pdf(
     with tempfile.TemporaryDirectory(prefix="pdf2pdfa_mrc_") as tmp:
         tmp_path = Path(tmp)
         for page_num in range(1, num_pages + 1):
-            logger.debug("  MRC Seite %d/%d", page_num, num_pages)
             page_dir = tmp_path / f"p{page_num:04d}"
             page_dir.mkdir()
 
             page_png = _render_page(source, page_num, text_dpi, page_dir)
-            mrc_page = _build_mrc_page(
+            mrc_page, effective_threshold = _build_mrc_page(
                 pdf_writer, page_png,
                 text_dpi, bg_dpi, bg_quality, text_threshold,
                 page_dir,
             )
             pdf_writer.pages.append(mrc_page)
+            logger.debug("  MRC Seite %d/%d (Threshold: %d%%)", page_num, num_pages, effective_threshold)
 
     pdf_writer.save(mrc_path)
 
@@ -712,14 +740,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--text-threshold",
         type=int,
-        default=40,
-        metavar="1-99",
-        choices=range(1, 100),
+        default=0,
+        metavar="0-99",
+        choices=range(0, 100),
         help=(
-            "Schwellwert für Text-Erkennung in Prozent (Standard: 40). "
-            "Niedriger = mehr Pixel als Text erkannt. "
-            "Höher = nur sehr dunkle Pixel als Text. "
-            "Empfohlen: 30-50."
+            "Schwellwert für Text-Erkennung in Prozent (Standard: 0 = automatisch). "
+            "0 = adaptiv: analysiert jede Seite und wählt optimal (50-60%%). "
+            "Manuell: 50 für schwarzen Text, 60 für grauen Text."
         ),
     )
     parser.add_argument(
@@ -744,9 +771,10 @@ def main() -> int:
 
     logger.info("pdf2pdfa - PDF → PDF/A-2b Konverter (MRC-Modus)")
     logger.info("ocrmypdf: %s | pdftoppm: %s | jbig2: %s", OCRMYPDF_BIN, PDFTOPPM_BIN, JBIG2_BIN)
+    threshold_str = "automatisch" if args.text_threshold == 0 else f"{args.text_threshold}%"
     logger.info(
-        "Ausgabe-Ordner: %s | Hintergrund: %d DPI, Q%d | Text-Schwellwert: %d%%",
-        args.output_dir, args.bg_dpi, args.bg_quality, args.text_threshold,
+        "Ausgabe-Ordner: %s | Hintergrund: %d DPI, Q%d | Text-Schwellwert: %s",
+        args.output_dir, args.bg_dpi, args.bg_quality, threshold_str,
     )
 
     pdfs = collect_pdfs(args.inputs)
