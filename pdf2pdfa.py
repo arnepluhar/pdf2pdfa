@@ -20,7 +20,7 @@ Usage:
     python pdf2pdfa.py *.pdf
     python pdf2pdfa.py /path/to/folder/
     python pdf2pdfa.py input.pdf --output-dir archiv
-    python pdf2pdfa.py scan.pdf --bg-quality 40 --text-threshold 40
+    python pdf2pdfa.py scan.pdf --sauvola-k 0.05  # dünnerer Text
 
 Requirements:
     brew install ocrmypdf          # includes tesseract, ghostscript
@@ -205,82 +205,90 @@ def _render_page(pdf_path: Path, page_num: int, dpi: int, out_dir: Path) -> Path
     return matches[-1]
 
 
-def _compute_adaptive_threshold(gray: np.ndarray) -> int:
+def _sauvola_threshold(gray: np.ndarray, window_size: int = 25, k: float = 0.1, r: float = 128.0) -> np.ndarray:
     """
-    Compute adaptive threshold based on document characteristics.
+    Compute Sauvola adaptive threshold using integral images.
     
-    Documents with mostly black text (like Generali) need ~50% threshold.
-    Documents with gray text (like Kreditkartenabrechnung) need ~60% threshold.
+    Sauvola's method computes per-pixel thresholds based on local statistics:
+        T(x,y) = mean(x,y) * (1 + k * ((std(x,y) / R) - 1))
     
-    Algorithm:
-      1. Find all "text candidate" pixels (gray < 150, i.e. < 60%)
-      2. Calculate ratio of very dark pixels (< 50) to total text candidates
-      3. If ratio < 30%: document has gray text → use 60%
-         If ratio < 50%: mixed text → use 55%
-         Otherwise: black text → use 50%
+    This naturally handles anti-aliased text: gray edge pixels get higher
+    thresholds (closer to local mean), so they're more likely classified
+    as background - producing thinner, more accurate text strokes.
     """
-    text_candidates = gray < 150  # Potential text pixels
-    total_text = np.sum(text_candidates)
+    if window_size % 2 == 0:
+        window_size += 1
     
-    if total_text == 0:
-        return 50  # Default for blank pages
+    h, w = gray.shape
+    half = window_size // 2
     
-    very_dark = np.sum(gray < 50)
-    dark_ratio = very_dark / total_text * 100
+    padded = np.pad(gray, half, mode='reflect')
     
-    if dark_ratio < 30:
-        return 60  # Gray text document (e.g., Kreditkartenabrechnung)
-    elif dark_ratio < 50:
-        return 55  # Mixed text
-    else:
-        return 50  # Black text document (e.g., Generali)
+    # Integral images: prepend row/col of zeros for easier indexing
+    # After prepending: integral[i+1,j+1] = sum of padded[0:i+1, 0:j+1]
+    padded_sum = np.cumsum(np.cumsum(padded, axis=0), axis=1)
+    padded_sqsum = np.cumsum(np.cumsum(padded ** 2, axis=0), axis=1)
+    
+    # Prepend zeros for standard integral image convention
+    sum_img = np.zeros((padded.shape[0] + 1, padded.shape[1] + 1), dtype=np.float64)
+    sum_img[1:, 1:] = padded_sum
+    sqsum_img = np.zeros((padded.shape[0] + 1, padded.shape[1] + 1), dtype=np.float64)
+    sqsum_img[1:, 1:] = padded_sqsum
+    
+    area = window_size * window_size
+    
+    # For original pixel (i,j), window in padded coords is [i, i+window_size) x [j, j+window_size)
+    # In integral coords (with +1 offset): corners at (i, j), (i, j+ws), (i+ws, j), (i+ws, j+ws)
+    y1 = np.arange(h).reshape(-1, 1)
+    x1 = np.arange(w).reshape(1, -1)
+    y2 = y1 + window_size
+    x2 = x1 + window_size
+    
+    # Integral image sum: I[y2,x2] - I[y1,x2] - I[y2,x1] + I[y1,x1]
+    window_sum = sum_img[y2, x2] - sum_img[y1, x2] - sum_img[y2, x1] + sum_img[y1, x1]
+    window_sqsum = sqsum_img[y2, x2] - sqsum_img[y1, x2] - sqsum_img[y2, x1] + sqsum_img[y1, x1]
+    
+    mean = window_sum / area
+    variance = np.maximum((window_sqsum / area) - (mean ** 2), 0)
+    std = np.sqrt(variance)
+    
+    threshold = mean * (1.0 + k * ((std / r) - 1.0))
+    
+    return gray < threshold
 
 
-def _make_text_mask(page_png: Path, threshold: int, out_dir: Path) -> tuple[Path, np.ndarray, int]:
+def _make_text_mask(page_png: Path, window_size: int, k: float, out_dir: Path) -> tuple[Path, np.ndarray]:
     """
-    Create a binary text mask from a page image, excluding colored areas.
+    Create binary text mask using Sauvola adaptive binarization.
     
-    This implements Adobe's approach: colored elements (logos, graphics) stay
-    in the background layer, only grayscale text goes into the mask.
+    Sauvola produces thinner, more accurate text than global thresholding
+    because it adapts to local contrast - anti-aliased gray pixels at text
+    edges get classified as background rather than foreground.
     
-    Algorithm:
-      1. Convert to grayscale, threshold for dark pixels
-      2. Calculate color saturation, exclude pixels with saturation > 20%
-      3. Result: Only dark AND non-colored pixels = text
-    
-    If threshold is 0, uses adaptive threshold based on document analysis.
-    
-    Returns: (mask_path, mask_array, effective_threshold)
+    Colored areas (logos, graphics) are excluded via saturation filtering.
     """
     img = Image.open(page_png).convert("RGB")
     arr = np.array(img)
     r, g, b = arr[:, :, 0].astype(float), arr[:, :, 1].astype(float), arr[:, :, 2].astype(float)
     
-    gray = 0.299 * r + 0.587 * g + 0.114 * b  # ITU-R BT.601 luminance
+    gray = 0.299 * r + 0.587 * g + 0.114 * b
     
-    # Adaptive threshold: analyze document to choose optimal value
-    if threshold == 0:
-        threshold = _compute_adaptive_threshold(gray)
-    
-    threshold_value = int(255 * threshold / 100.0)
-    dark_mask = gray < threshold_value
+    dark_mask = _sauvola_threshold(gray, window_size=window_size, k=k)
     
     max_rgb = np.maximum(np.maximum(r, g), b)
     min_rgb = np.minimum(np.minimum(r, g), b)
     with np.errstate(divide='ignore', invalid='ignore'):
-        saturation = np.where(max_rgb > 0, (max_rgb - min_rgb) / max_rgb, 0)  # HSV saturation
+        saturation = np.where(max_rgb > 0, (max_rgb - min_rgb) / max_rgb, 0)
     
     colored_mask = saturation > 0.20
     text_mask = dark_mask & ~colored_mask
     
-    # jbig2enc inverts: black(0) in PBM → white(1) in JBIG2, so we invert the mask
-    # We want text=1 in JBIG2, so save text as black(0) in PBM
     inverted_mask = ~text_mask
     mask_img = Image.fromarray(inverted_mask.astype(np.uint8) * 255, mode='L')
     mask_path = out_dir / "mask.pbm"
     mask_img.save(mask_path, format='PPM')
     
-    return mask_path, text_mask, threshold
+    return mask_path, text_mask
 
 
 def _compress_mask_jbig2(mask_pbm: Path, out_dir: Path) -> Path:
@@ -336,19 +344,18 @@ def _build_mrc_page(
     text_dpi: int,
     bg_dpi: int,
     bg_quality: int,
-    text_threshold: int,
+    window_size: int,
+    sauvola_k: float,
     work_dir: Path,
-) -> tuple[pikepdf.Page, int]:
+) -> pikepdf.Page:
     """
     Build one MRC page in the pikepdf document.
 
     Layer structure (bottom to top):
       1. Color JPEG background at bg_dpi (low res, small file)
       2. JBIG2 stencil mask at text_dpi (high res, lossless text)
-    
-    Returns: (page, effective_threshold) - threshold may differ from input if adaptive (0)
     """
-    mask_pbm, text_mask, effective_threshold = _make_text_mask(page_png, text_threshold, work_dir)
+    mask_pbm, text_mask = _make_text_mask(page_png, window_size, sauvola_k, work_dir)
     mask_jbig2 = _compress_mask_jbig2(mask_pbm, work_dir)
     
     bg_path, bg_w, bg_h = _make_background_jpeg(
@@ -412,7 +419,7 @@ def _build_mrc_page(
         Contents=pikepdf.Stream(pdf_writer, content.encode()),
     )
 
-    return pikepdf.Page(page_dict), effective_threshold
+    return pikepdf.Page(page_dict)
 
 
 def _build_mrc_pdf(
@@ -421,7 +428,8 @@ def _build_mrc_pdf(
     text_dpi: int,
     bg_dpi: int,
     bg_quality: int,
-    text_threshold: int,
+    window_size: int,
+    sauvola_k: float,
     logger: logging.Logger,
 ) -> None:
     """Build a full MRC PDF from all pages of source."""
@@ -437,13 +445,13 @@ def _build_mrc_pdf(
             page_dir.mkdir()
 
             page_png = _render_page(source, page_num, text_dpi, page_dir)
-            mrc_page, effective_threshold = _build_mrc_page(
+            mrc_page = _build_mrc_page(
                 pdf_writer, page_png,
-                text_dpi, bg_dpi, bg_quality, text_threshold,
+                text_dpi, bg_dpi, bg_quality, window_size, sauvola_k,
                 page_dir,
             )
             pdf_writer.pages.append(mrc_page)
-            logger.debug("  MRC Seite %d/%d (Threshold: %d%%)", page_num, num_pages, effective_threshold)
+            logger.debug("  MRC Seite %d/%d", page_num, num_pages)
 
     pdf_writer.save(mrc_path)
 
@@ -522,7 +530,8 @@ def convert_single(
     output_dir: str,
     bg_quality: int,
     bg_dpi: int,
-    text_threshold: int,
+    window_size: int,
+    sauvola_k: float,
     logger: logging.Logger,
     verbose: bool = False,
 ) -> ConversionResult:
@@ -545,7 +554,8 @@ def convert_single(
                 text_dpi=300,
                 bg_dpi=bg_dpi,
                 bg_quality=bg_quality,
-                text_threshold=text_threshold,
+                window_size=window_size,
+                sauvola_k=sauvola_k,
                 logger=logger,
             )
         except Exception as exc:
@@ -622,7 +632,8 @@ def run_batch(
     output_dir: str,
     bg_quality: int,
     bg_dpi: int,
-    text_threshold: int,
+    window_size: int,
+    sauvola_k: float,
     logger: logging.Logger,
     verbose: bool = False,
 ) -> ConversionStats:
@@ -631,7 +642,7 @@ def run_batch(
 
     for idx, pdf in enumerate(pdfs, start=1):
         logger.info("[%d/%d] %s", idx, total, pdf.name)
-        result = convert_single(pdf, output_dir, bg_quality, bg_dpi, text_threshold, logger, verbose=verbose)
+        result = convert_single(pdf, output_dir, bg_quality, bg_dpi, window_size, sauvola_k, logger, verbose=verbose)
         stats.results.append(result)
 
     return stats
@@ -694,7 +705,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  %(prog)s *.pdf --output-dir archiv\n"
             "  %(prog)s /Dokumente/ --output-dir /Dokumente/pdfa\n"
             "  %(prog)s scan.pdf --bg-quality 50 --log conversion.log\n"
-            "  %(prog)s scan.pdf --text-threshold 35   # hellerer Text\n"
+            "  %(prog)s scan.pdf --sauvola-k 0.05   # dünnerer Text\n"
         ),
     )
     parser.add_argument(
@@ -738,15 +749,24 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--text-threshold",
+        "--window-size",
         type=int,
-        default=0,
-        metavar="0-99",
-        choices=range(0, 100),
+        default=25,
+        metavar="N",
         help=(
-            "Schwellwert für Text-Erkennung in Prozent (Standard: 0 = automatisch). "
-            "0 = adaptiv: analysiert jede Seite und wählt optimal (50-60%%). "
-            "Manuell: 50 für schwarzen Text, 60 für grauen Text."
+            "Fenstergröße für Sauvola-Binarisierung (Standard: 25). "
+            "Größer = glattere Schwellwerte, besser für Anti-Aliasing."
+        ),
+    )
+    parser.add_argument(
+        "--sauvola-k",
+        type=float,
+        default=0.1,
+        metavar="K",
+        help=(
+            "Sauvola k-Faktor (Standard: 0.1). "
+            "Niedriger = erhält feine Striche, höher = weniger Rauschen. "
+            "Empfohlen: 0.05-0.2 für dünneren Text."
         ),
     )
     parser.add_argument(
@@ -771,10 +791,9 @@ def main() -> int:
 
     logger.info("pdf2pdfa - PDF → PDF/A-2b Konverter (MRC-Modus)")
     logger.info("ocrmypdf: %s | pdftoppm: %s | jbig2: %s", OCRMYPDF_BIN, PDFTOPPM_BIN, JBIG2_BIN)
-    threshold_str = "automatisch" if args.text_threshold == 0 else f"{args.text_threshold}%"
     logger.info(
-        "Ausgabe-Ordner: %s | Hintergrund: %d DPI, Q%d | Text-Schwellwert: %s",
-        args.output_dir, args.bg_dpi, args.bg_quality, threshold_str,
+        "Ausgabe-Ordner: %s | Hintergrund: %d DPI, Q%d | Sauvola: window=%d, k=%.2f",
+        args.output_dir, args.bg_dpi, args.bg_quality, args.window_size, args.sauvola_k,
     )
 
     pdfs = collect_pdfs(args.inputs)
@@ -785,7 +804,7 @@ def main() -> int:
     logger.info("Gefunden: %d PDF-Datei(en)", len(pdfs))
 
     stats = run_batch(
-        pdfs, args.output_dir, args.bg_quality, args.bg_dpi, args.text_threshold,
+        pdfs, args.output_dir, args.bg_quality, args.bg_dpi, args.window_size, args.sauvola_k,
         logger, verbose=args.verbose,
     )
     print_statistics(stats, logger)
