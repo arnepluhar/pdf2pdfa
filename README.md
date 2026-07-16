@@ -2,6 +2,14 @@
 
 Konvertiert gescannte PDF-Dateien zu **PDF/A-2b** (ISO 19005-2) mit deutscher OCR und MRC-Kompression.
 
+## Enthaltene Scripts
+
+| Script | Zweck |
+|--------|-------|
+| **pdf2pdfa.py** | MRC-Kompression + PDF/A-2b Konvertierung (Hauptscript) |
+| **analyze_pdfs.py** | PDF-Analyse: Seiten, DPI, Farbmodus, OCR-Status, PDF/A-Version |
+| **cleanup_pdfs.py** | Paperless-ngx inspirierte Bereinigung: Deskew, Hintergrund-Entfernung, Re-OCR |
+
 ## Funktionen
 
 - **PDF/A-2b** – Langzeitarchivierungsformat nach ISO 19005-2
@@ -222,3 +230,90 @@ Siehe [docs/adr-001-tool-choice.md](docs/adr-001-tool-choice.md) für die vollst
 ## Lizenz
 
 MIT – siehe [LICENSE](LICENSE)
+
+---
+
+## analyze_pdfs.py
+
+Analysiert PDFs und zeigt eine Übersichtstabelle mit:
+- Seitenzahl, Dateigröße, DPI
+- Farbmodus (Farbe/Graustufen)
+- OCR-Status
+- PDF/A-Version (1a, 1b, 2a, 2b, 3a, 3b)
+
+### Verwendung
+
+```bash
+python analyze_pdfs.py /Pfad/zu/PDFs/
+
+# JSON-Export
+python analyze_pdfs.py /Pfad/zu/PDFs/ --json analyse.json
+```
+
+### Beispielausgabe
+
+```
+============================================================================
+Filename                                      Pages     Size     DPI      Color  OCR    PDF/A Images
+============================================================================
+2024-01-15 - Rechnung.pdf                         1    54 KB     300      color    ✓ PDF/A-2b      2
+2024-02-20 - Vertrag.pdf                          4   320 KB     300  grayscale    ✓ PDF/A-2b     11
+============================================================================
+
+Summary: 2 PDFs, 5 pages, 374 KB total
+OCR: 2/2, PDF/A: 2/2, Grayscale: 1/2
+```
+
+---
+
+## cleanup_pdfs.py
+
+Paperless-ngx inspirierte Bereinigung für bereits vorhandene PDFs. Ideal für:
+- Verbesserung der OCR-Qualität (Deutsch)
+- Konvertierung zu PDF/A-2b
+- Deskew (schiefe Scans begradigen)
+- Hintergrund-Entfernung (durchscheinende Rückseiten)
+
+### Modi
+
+| Modus | Beschreibung | Dateigröße |
+|-------|--------------|------------|
+| **--redo-ocr** (Standard) | Ersetzt nur OCR-Layer, behält Bilder | ≈ gleich |
+| **--force-ocr** | Rendert PDF komplett neu (ermöglicht --deskew) | größer |
+| **--skip-ocr** | Nur PDF/A-2b Konvertierung | variabel |
+
+### Verwendung
+
+```bash
+# Standard: Nur OCR verbessern + PDF/A-2b
+python cleanup_pdfs.py /Pfad/zu/PDFs/ -o ausgabe/
+
+# Mit Deskew (benötigt --force-ocr)
+python cleanup_pdfs.py /Pfad/zu/PDFs/ -o ausgabe/ --force-ocr
+
+# Volle Pipeline: Unpaper + Hintergrund-Entfernung
+python cleanup_pdfs.py /Pfad/zu/PDFs/ -o ausgabe/ --full-pipeline --unpaper --remove-background
+
+# Einzeldatei
+python cleanup_pdfs.py dokument.pdf -o ausgabe/
+```
+
+### Optionen
+
+| Option | Beschreibung |
+|--------|--------------|
+| `-o, --output` | Ausgabe-Ordner (Standard: ./cleaned) |
+| `--force-ocr` | PDF komplett neu rendern (langsamer, größere Dateien) |
+| `--skip-ocr` | Nur PDF/A-2b, kein OCR |
+| `--unpaper` | Unpaper für Deskew/Cleanup (langsam, gut für alte Scans) |
+| `--remove-background` | Hintergrund/Durchscheinen entfernen |
+| `--grayscale` | In Graustufen konvertieren |
+| `-l, --language` | OCR-Sprache (Standard: deu+eng) |
+| `-j, --workers` | Parallele Verarbeitung |
+| `--overwrite` | Vorhandene Dateien überschreiben |
+
+### Hinweise
+
+- `--redo-ocr` ist **nicht** kompatibel mit `--deskew`, `--clean-final`, `--remove-background`
+- Für Deskew muss `--force-ocr` verwendet werden (rendert das PDF neu)
+- `--full-pipeline` wird automatisch aktiviert bei `--unpaper` oder `--remove-background`

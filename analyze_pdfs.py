@@ -285,8 +285,7 @@ if __name__ == "__main__":
     import argparse
     
     parser = argparse.ArgumentParser(description="Analyze PDFs for cleanup preprocessing")
-    parser.add_argument("folder", nargs="?", default="/Users/arnepluhar/Desktop/Scans 2",
-                       help="Folder containing PDFs to analyze")
+    parser.add_argument("folder", help="Folder containing PDFs to analyze")
     parser.add_argument("--json", "-j", metavar="FILE", help="Export results to JSON file")
     
     args = parser.parse_args()

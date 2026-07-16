@@ -1,12 +1,22 @@
 # Security Advisory
 
 **Project:** pdf2pdfa  
-**Date:** 2026-07-15  
+**Date:** 2026-07-16  
 **Audited with:** pip-audit
 
 ## Summary
 
 Security audit performed on all Python dependencies. Direct dependencies used by pdf2pdfa have been updated to address known vulnerabilities.
+
+## Scripts Security Review
+
+| Script | Command Injection | Path Traversal | Status |
+|--------|-------------------|----------------|--------|
+| pdf2pdfa.py | ✓ Safe (list args) | ✓ Path objects | Secure |
+| analyze_pdfs.py | ✓ Safe (list args) | ✓ Path objects | Secure |
+| cleanup_pdfs.py | ✓ Safe (list args) | ✓ Path objects | Secure |
+
+All scripts use `subprocess.run()` with list arguments (not shell=True), preventing command injection.
 
 ## Direct Dependencies Status
 

@@ -1,16 +1,24 @@
 # Software Bill of Materials (SBOM)
 
 **Project:** pdf2pdfa  
-**Version:** 1.0.0  
-**Date:** 2026-07-15  
+**Version:** 1.1.0  
+**Date:** 2026-07-16  
 **Format:** CycloneDX-inspired Markdown
+
+## Scripts
+
+| Script | Purpose |
+|--------|---------|
+| pdf2pdfa.py | MRC compression + PDF/A-2b conversion for scanned documents |
+| analyze_pdfs.py | Analyze PDFs: pages, DPI, color mode, OCR status, PDF/A version |
+| cleanup_pdfs.py | Paperless-ngx inspired cleanup: deskew, background removal, re-OCR |
 
 ## Python Dependencies (Required)
 
 | Component | Version | License | Purpose | Homepage |
 |-----------|---------|---------|---------|----------|
 | pikepdf | 10.10.0 | MPL-2.0 | PDF assembly, metadata | https://github.com/pikepdf/pikepdf |
-| Pillow | 11.1.0 | MIT-CMU | Image processing | https://python-pillow.github.io |
+| Pillow | 12.3.0 | MIT-CMU | Image processing | https://python-pillow.github.io |
 | NumPy | 2.5.1 | BSD-3-Clause | Array operations, Sauvola | https://numpy.org |
 
 ## Python Dependencies (Optional)
@@ -21,14 +29,15 @@
 
 ## System Dependencies (Required)
 
-| Component | Version | License | Purpose | Homepage |
-|-----------|---------|---------|---------|----------|
-| ocrmypdf | 17.8.0 | MPL-2.0 | OCR + PDF/A metadata | https://ocrmypdf.readthedocs.io |
-| jbig2enc | 0.32 | Apache-2.0 | JBIG2 text mask compression | https://github.com/agl/jbig2enc |
-| poppler (pdftoppm) | 26.07.0 | GPL-2.0 | PDF page rendering | https://poppler.freedesktop.org |
-| ImageMagick (convert) | 6.9.13 | Apache-2.0 | Image format conversion | https://imagemagick.org |
-| Tesseract | 5.x | Apache-2.0 | OCR engine (via ocrmypdf) | https://github.com/tesseract-ocr |
-| Ghostscript | 10.x | AGPL-3.0 | PDF processing (via ocrmypdf) | https://ghostscript.com |
+| Component | Version | License | Purpose | Used By |
+|-----------|---------|---------|---------|---------|
+| ocrmypdf | 17.8.0 | MPL-2.0 | OCR + PDF/A metadata | pdf2pdfa.py, cleanup_pdfs.py |
+| jbig2enc | 0.32 | Apache-2.0 | JBIG2 text mask compression | pdf2pdfa.py |
+| poppler | 26.07.0 | GPL-2.0 | PDF rendering (pdftoppm, pdfinfo, pdfimages, pdftotext) | all scripts |
+| ImageMagick | 6.9.13 | Apache-2.0 | Image format conversion | pdf2pdfa.py, cleanup_pdfs.py |
+| unpaper | 7.0.0 | GPL-2.0 | Deskew, background cleanup | cleanup_pdfs.py |
+| Tesseract | 5.5.2 | Apache-2.0 | OCR engine (via ocrmypdf) | pdf2pdfa.py, cleanup_pdfs.py |
+| Ghostscript | 10.6.0 | AGPL-3.0 | PDF processing (via ocrmypdf) | pdf2pdfa.py, cleanup_pdfs.py |
 
 ## Transitive Dependencies
 
