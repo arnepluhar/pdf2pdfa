@@ -115,7 +115,10 @@ def check_ocr_text(pdf_path: Path) -> tuple[bool, list[str]]:
 
 
 def check_pdfa_status(pdf_path: Path) -> tuple[bool, str]:
-    """Check PDF/A compliance using verapdf or pikepdf."""
+    """Check PDF/A compliance using pikepdf metadata.
+    
+    Returns (is_pdfa, version_string) where version_string is like "PDF/A-2b".
+    """
     try:
         import pikepdf
         with pikepdf.open(pdf_path) as pdf:
@@ -123,9 +126,14 @@ def check_pdfa_status(pdf_path: Path) -> tuple[bool, str]:
             if meta:
                 xml = str(meta)
                 if "pdfaid:part" in xml.lower():
-                    match = re.search(r'pdfaid:part["\'>]+(\d+)', xml, re.IGNORECASE)
-                    if match:
-                        return True, f"PDF/A-{match.group(1)}"
+                    # Extract part (1, 2, 3) and conformance (A, B, U)
+                    part_match = re.search(r'pdfaid:part[="\s>]+(\d+)', xml, re.IGNORECASE)
+                    conf_match = re.search(r'pdfaid:conformance[="\s>]+([ABUabu])', xml, re.IGNORECASE)
+                    
+                    if part_match:
+                        part = part_match.group(1)
+                        conf = conf_match.group(1).lower() if conf_match else ""
+                        return True, f"PDF/A-{part}{conf}"
                     return True, "PDF/A"
     except Exception:
         pass
